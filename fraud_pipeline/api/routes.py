@@ -8,6 +8,7 @@ Endpoints:
   POST /fraud/analyze/batch   — batch processing
 """
 from __future__ import annotations
+# pyrefly: ignore [missing-import]
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel
 from typing import List
@@ -16,6 +17,12 @@ from fraud_pipeline.schemas import ClaimState
 from fraud_pipeline.pipeline import FraudPipeline
 from fraud_pipeline.services.postgres_service import PostgresService
 from fraud_pipeline.utils.logger import get_logger
+import sys
+import os
+
+POLICY_AGENT_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../policy_agent"))
+if POLICY_AGENT_PATH not in sys.path:
+    sys.path.insert(0, POLICY_AGENT_PATH)
 
 logger = get_logger("API")
 
@@ -135,3 +142,98 @@ async def analyze_batch(requests: List[AnalyzeRequest]):
         except Exception as e:
             results.append({"status": "error", "error": str(e)})
     return {"total": len(results), "results": results}
+
+
+# ── Analyze Full (Fraud + Policy Interpretation) ────────────────────────────────
+
+@router.post("/analyze-full", summary="Run fraud analysis AND policy interpretation")
+async def analyze_full(request: AnalyzeRequest):
+    """
+    Run all 7 fraud intelligence agents AND the policy orchestrator.
+    """
+    # 1. Validate input
+    try:
+        state = ClaimState(**request.claim_case)
+    except Exception as e:
+        logger.error("invalid_input", error=str(e))
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid claim_case format: {e}",
+        )
+
+    # 2. Run fraud pipeline
+    try:
+        package = _pipeline.run(state)
+        result = package.model_dump()
+    except Exception as e:
+        logger.error("pipeline_error", error=str(e), claim_id=state.claim_case_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Pipeline execution failed: {e}",
+        )
+
+    # 3. Persist to PostgreSQL
+    saved = _postgres.save_fraud_result(result)
+    result["_saved_to_db"] = saved
+
+    # 4. Construct fraud_payload for policy orchestrator
+    raw_claim_data = request.claim_case
+    fraud_payload = {
+        "claim_case_id": package.claim_case_id,
+        "status": "success",
+        "result": {
+            "claim_case_id": package.claim_case_id,
+            "claim_profile": {
+                "policy_id": state.policy_number,
+                "claimant_name": state.claimant.name,
+                "life_assured_name": state.life_assured.name,
+                "life_assured_age_at_entry": state.life_assured.age,
+                "incident_type": raw_claim_data.get("incident_type", "NATURAL"),
+                "incident_date": state.death_information.date_of_death,
+                "cause_of_death": state.death_information.cause_of_death,
+                "death_type": raw_claim_data.get("death_type", "NATURAL"),
+                "months_since_inception": raw_claim_data.get("months_since_inception", 0),
+                "is_policy_in_force": raw_claim_data.get("is_policy_in_force", True),
+                "premium_payment_type": raw_claim_data.get("premium_payment_type", "REGULAR"),
+                "sum_assured": state.policy_sum_assured,
+                "annualised_premium": state.policy_premium,
+                "payout_option_chosen": raw_claim_data.get("payout_option_chosen", "LUMP_SUM"),
+                "documents_verified": [
+                    f"{d.doc_type} (OCR conf: {d.ocr_confidence})"
+                    for d in state.submitted_documents
+                ],
+                "document_flags": state.validation_flags,
+            },
+            "fraud_analysis": package.fraud_analysis or {},
+            "trust_analysis": package.trust_analysis or {},
+            "external_verification": package.external_verification or {},
+            "early_claim_analysis": package.early_claim_analysis or {},
+            "non_disclosure_analysis": package.non_disclosure_analysis or {},
+            "conflict_resolution": package.conflict_resolution or {},
+            "graph_analysis": package.graph_analysis or {},
+            "final_recommendation": package.final_recommendation,
+            "escalation_required": package.escalation_required,
+        }
+    }
+
+    # 5. Run policy orchestrator
+    try:
+        from mock_data import get_initial_state  # type: ignore
+        from orchestrator import app as policy_app  # type: ignore
+        
+        initial_state = get_initial_state(fraud_payload=fraud_payload)
+        final_state = policy_app.invoke(initial_state)
+        
+        return {
+            "fraud_result": result,
+            "policy_decision_report": final_state.get("claim_decision_report"),
+            "policy_final_status": final_state.get("final_status"),
+            "detailed_summary": final_state.get("detailed_summary"),
+        }
+    except Exception as e:
+        logger.error(f"policy_orchestrator_error: {str(e)} | claim_id: {state.claim_case_id}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Policy Orchestrator execution failed: {e}",
+        )
+
